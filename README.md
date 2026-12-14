@@ -1,29 +1,28 @@
-# Codex Switcher (macOS Menu Bar)
+# 🔁 Codex Switcher
 
-A tiny, zero-dependency native macOS menu bar app for switching between two OpenAI Codex accounts in **1 click** — without logging out, revoking OAuth tokens, or losing your chat history/context (`~/.codex/sessions/`).
+**Hit your OpenAI Codex usage limit mid-flow? Stop doing the `logout → browser login → lose your mind` dance.**  
+One click (or `⌥Click`) in your macOS menu bar swaps accounts, keeps **100% of your chat history & context**, and lets you keep shipping. 🚀
 
-## Why?
-
-Running `codex logout` revokes your OAuth tokens on the server, forcing a full browser sign-in every time you hit a usage limit on one account.  
-**Codex Switcher** snapshots each account's `auth.json` under `~/.codex/switcher/profiles/` (`0600` permissions) and swaps only `~/.codex/auth.json`, keeping your sessions, memories, and config untouched.
-
-## Features
-
-- **Menu Bar Indicator:** Shows `Acc 1` or `Acc 2` (with email & plan in the menu).
-- **1-Click / `⌥Click` Toggle:** Click the menu bar icon → **Switch to Account 2**, or **Option-Click (`⌥` + Click)** the icon to toggle immediately.
-- **Preserves Rotated Refresh Tokens:** Automatically saves the active `~/.codex/auth.json` back to its matching profile (by `login_owner_id` / `account_id` / email) before switching and every 60 seconds.
-- **Zero-Disruption Browser Onboarding:** Adds Account 2 via `codex login` in an isolated temporary `CODEX_HOME`, so Account 1 isn't logged out while you sign in.
-- **Auto-Restart Desktop App:** Optionally restarts the ChatGPT / Codex macOS app (`/Applications/ChatGPT.app`) cleanly so the new account takes effect immediately.
-- **Launch at Login:** Built-in toggle in **Accounts & Settings**.
-- **Zero External Dependencies:** Pure Swift + AppKit (`swiftc` only, no SwiftBar/Hammerspoon/Electron).
+<p align="center">
+  <img src="assets/demo.gif" alt="Codex Switcher Demo" width="820" />
+</p>
 
 ---
 
-## Install (Pick One)
+## 😤 Why This Exists
 
-### Option A: Build & Install Locally (Recommended — No Gatekeeper Warning)
+Running `codex logout` nukes your tokens on OpenAI's servers, forcing you to re-authenticate every single time you bounce between accounts.
 
-Requires macOS 13+ and Xcode Command Line Tools (`xcode-select --install` if you don't already have `swiftc`).
+**Codex Switcher** plays smarter:
+- 🧠 **Zero Context Loss:** Leaves `~/.codex/sessions/`, memories, and thread history completely untouched.
+- 🔁 **Token Sync-Back:** Saves your active `~/.codex/auth.json` back to its profile before switching (and every 60s), so rotated OAuth refresh tokens don't go stale.
+- ⚡ **Instant Toggle:** Click the menu bar icon, hit `⌘1`–`⌘9`, or **`⌥Click`** the icon to cycle through all your accounts.
+- 🧩 **Unlimited Accounts:** Add 2, 3, or 10 accounts (*Work*, *Personal*, *Burner #3*…) — rename, reorder, and customize how they appear in your menu bar.
+- 🔄 **Auto-Restart:** Gracefully restarts ChatGPT / Codex Desktop on switch so it picks up the new quota immediately.
+
+---
+
+## ⚡ 10-Second Install (macOS)
 
 ```bash
 git clone https://github.com/kanishkcs/codex-switcher.git
@@ -31,49 +30,52 @@ cd codex-switcher
 ./install.sh
 ```
 
-This compiles `Codex Switcher.app`, installs it into `/Applications` (or `~/Applications`), and launches it.
+> **No Xcode needed** — just macOS Command Line Tools (`swiftc`). Zero Electron, zero SwiftBar, zero background bloat.
 
-### Option B: Download Prebuilt App (GitHub Releases)
+<details>
+<summary><b>📦 Prefer a prebuilt .app?</b> Download from Releases</summary>
 
-1. Download `Codex-Switcher-macOS-universal.zip` from the **Releases** page.
+1. Grab `Codex-Switcher-macOS-universal.zip` from [**Releases**](https://github.com/kanishkcs/codex-switcher/releases).
 2. Unzip and drag `Codex Switcher.app` into `/Applications`.
-3. **First launch (unsigned app):** Right-click `Codex Switcher.app` → **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Codex Switcher.app"`).
+3. First launch (unsigned app): **Right-click → Open** (or run `xattr -dr com.apple.quarantine "/Applications/Codex Switcher.app"`).
+
+</details>
 
 ---
 
-## First-Time Setup (2 Steps)
+## 🎮 Setup (Literally 2 Clicks)
 
-1. **Account 1 is captured automatically:** If you are already logged in to Codex / ChatGPT on your Mac, opening **Codex Switcher** automatically snapshots your current `~/.codex/auth.json` as **Account 1** and sets `cli_auth_credentials_store = "file"` in `~/.codex/config.toml`.
-2. **Add Account 2:**
-   - Click `Acc 1` in the menu bar → **Add Account 2 (Browser Login)…**.
-   - Sign in with your second OpenAI account in the browser window that opens. *(Tip: If your browser automatically signs into Account 1, open the login link in a Private/Incognito window or choose "Use another account".)*
-   - Once saved, click **Switch to Account 2** (or `⌥Click` the menu bar icon) anytime!
+1. **Account 1 is automatic:** Already logged in? Opening Codex Switcher auto-captures your current `~/.codex/auth.json` as **Account 1**.
+2. **Add more accounts:** Click the menu bar icon → **`+ Add Account…`** → give it a name → sign in via browser.  
+   *(Tip: If your browser auto-logs into Account 1, open the login tab in a Private/Incognito window or switch OpenAI accounts — the app catches accidental duplicates for you.)*
+
+<p align="center">
+  <img src="assets/preview.png" alt="Codex Switcher Menu Bar UI" width="760" />
+</p>
 
 ---
 
-## Packaging & Releasing Yourself
+## 🛠️ Customizable Everything
 
-To build a universal (`arm64` + `x86_64`) distributable `.app` and `.zip`:
+Open **Manage Accounts** or **Settings** right from the menu bar:
+- **Rename** any account (`Work`, `Personal`, `Team`, `Alt #3`)
+- **Reorder** your `⌥Click` cycle order (`Move Up` / `Move Down`)
+- **Menu Bar Display:** Show your custom account name (`Work`) or compact index (`Acc 1`)
+- **Launch at Login** & **Auto-Restart ChatGPT / Codex App** toggles
+- **Re-login / Overwrite / Remove** any profile anytime (profiles live safely in `~/.codex/switcher/profiles/` with `0600` permissions)
 
-```bash
-./scripts/package.sh --universal
-```
+---
 
-Outputs are written to `dist/Codex-Switcher-macOS-universal.zip`. Pushing a tag (`git tag v1.0.0 && git push --tags`) also triggers the included GitHub Actions workflow to attach a release zip automatically.
-
-## Uninstall
+## 🧹 Uninstall
 
 ```bash
 ./uninstall.sh
 ```
+Removes the app and LaunchAgent. Leaves your `~/.codex/auth.json` and chat sessions untouched.
 
-Your `~/.codex/auth.json` and session history are never deleted.
+---
 
-## Security Notes
-
-- Profile snapshots are stored locally in `~/.codex/switcher/profiles/` with `0600` POSIX permissions (`0700` directory).
-- Nothing is sent over the network by Codex Switcher itself; browser login is delegated directly to your installed `codex` CLI binary.
-
-## License
-
-MIT
+<p align="center">
+  Built for devs who refuse to wait 4 hours for a rate limit to reset. ☕<br/>
+  MIT License
+</p>

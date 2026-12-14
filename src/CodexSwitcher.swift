@@ -3,48 +3,73 @@ import Foundation
 
 // MARK: - Models
 
-enum AccountSlot: String, Codable, CaseIterable {
-    case account1
-    case account2
-
-    var other: AccountSlot {
-        self == .account1 ? .account2 : .account1
-    }
-
-    var defaultLabel: String {
-        self == .account1 ? "Account 1" : "Account 2"
-    }
-
-    var shortBadge: String {
-        self == .account1 ? "1" : "2"
-    }
-
-    var fileName: String {
-        "\(rawValue).json"
-    }
+struct AccountProfile: Codable, Equatable {
+    var id: String
+    var label: String
+    var fileName: String
 }
 
 struct SwitcherState: Codable {
-    var activeSlot: AccountSlot?
+    var accounts: [AccountProfile]
+    var activeAccountId: String?
     var autoRestartApp: Bool
-    var labels: [String: String]
+    var showLabelInMenuBar: Bool
 
-    init(
-        activeSlot: AccountSlot? = .account1,
-        autoRestartApp: Bool = true,
-        labels: [String: String] = [
-            AccountSlot.account1.rawValue: "Account 1",
-            AccountSlot.account2.rawValue: "Account 2"
-        ]
-    ) {
-        self.activeSlot = activeSlot
-        self.autoRestartApp = autoRestartApp
-        self.labels = labels
+    enum CodingKeys: String, CodingKey {
+        case accounts
+        case activeAccountId
+        case autoRestartApp
+        case showLabelInMenuBar
+        // Legacy v1.0.0 keys for seamless migration
+        case activeSlot
+        case labels
     }
 
-    func label(for slot: AccountSlot) -> String {
-        let custom = labels[slot.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (custom?.isEmpty == false) ? custom! : slot.defaultLabel
+    init(
+        accounts: [AccountProfile] = [],
+        activeAccountId: String? = nil,
+        autoRestartApp: Bool = true,
+        showLabelInMenuBar: Bool = true
+    ) {
+        self.accounts = accounts
+        self.activeAccountId = activeAccountId
+        self.autoRestartApp = autoRestartApp
+        self.showLabelInMenuBar = showLabelInMenuBar
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.autoRestartApp = (try? c.decode(Bool.self, forKey: .autoRestartApp)) ?? true
+        self.showLabelInMenuBar = (try? c.decode(Bool.self, forKey: .showLabelInMenuBar)) ?? true
+
+        if let decodedAccounts = try? c.decode([AccountProfile].self, forKey: .accounts) {
+            self.accounts = decodedAccounts
+            self.activeAccountId = try? c.decodeIfPresent(String.self, forKey: .activeAccountId)
+        } else {
+            // Migrate v1.0.0 state format
+            let legacyLabels = (try? c.decode([String: String].self, forKey: .labels)) ?? [:]
+            let legacySlot = try? c.decodeIfPresent(String.self, forKey: .activeSlot)
+            var migrated: [AccountProfile] = []
+            for idx in 1...2 {
+                let key = "account\(idx)"
+                let label = legacyLabels[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                migrated.append(AccountProfile(
+                    id: key,
+                    label: (label?.isEmpty == false) ? label! : "Account \(idx)",
+                    fileName: "\(key).json"
+                ))
+            }
+            self.accounts = migrated
+            self.activeAccountId = legacySlot
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(accounts, forKey: .accounts)
+        try c.encodeIfPresent(activeAccountId, forKey: .activeAccountId)
+        try c.encode(autoRestartApp, forKey: .autoRestartApp)
+        try c.encode(showLabelInMenuBar, forKey: .showLabelInMenuBar)
     }
 }
 
@@ -130,25 +155,69 @@ final class CodexAccountManager {
             self.state = loaded
         } else {
             self.state = SwitcherState()
-            saveState()
         }
 
+        reconcileProfilesOnDisk()
         bootstrapFirstRunIfNeeded()
+        saveState()
+    }
+
+    private func reconcileProfilesOnDisk() {
+        // Keep only entries whose files exist, except if migrating legacy account1/account2
+        state.accounts = state.accounts.filter { hasProfileFile($0) }
+
+        // Pick up any orphaned .json profile files in profilesDir
+        if let files = try? fileManager.contentsOfDirectory(atPath: profilesDir.path) {
+            let sortedFiles = files.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.sorted()
+            for file in sortedFiles {
+                if !state.accounts.contains(where: { $0.fileName == file }) {
+                    let base = String(file.dropLast(5))
+                    let pretty = base == "account1" ? "Account 1" : (base == "account2" ? "Account 2" : base)
+                    state.accounts.append(AccountProfile(id: base, label: pretty, fileName: file))
+                }
+            }
+        }
     }
 
     private func bootstrapFirstRunIfNeeded() {
-        if !hasProfile(.account1), !hasProfile(.account2), fileManager.fileExists(atPath: activeAuthURL.path) {
-            syncActiveAuthBackToMatchingProfile()
+        if state.accounts.isEmpty, fileManager.fileExists(atPath: activeAuthURL.path) {
+            _ = addAccountFromActiveAuth(label: "Account 1")
             ensureFileAuthStoreConfig()
         }
     }
 
-    func profileURL(for slot: AccountSlot) -> URL {
-        profilesDir.appendingPathComponent(slot.fileName)
+    func profileURL(for account: AccountProfile) -> URL {
+        profilesDir.appendingPathComponent(account.fileName)
     }
 
-    func hasProfile(_ slot: AccountSlot) -> Bool {
-        fileManager.fileExists(atPath: profileURL(for: slot).path)
+    func hasProfileFile(_ account: AccountProfile) -> Bool {
+        fileManager.fileExists(atPath: profileURL(for: account).path)
+    }
+
+    func account(withId id: String?) -> AccountProfile? {
+        guard let id = id else { return nil }
+        return state.accounts.first(where: { $0.id == id })
+    }
+
+    func nextDefaultLabel() -> String {
+        var idx = state.accounts.count + 1
+        let existing = Set(state.accounts.map { $0.label.lowercased() })
+        while existing.contains("account \(idx)") {
+            idx += 1
+        }
+        return "Account \(idx)"
+    }
+
+    func makeNewAccountProfile(label: String) -> AccountProfile {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalLabel = trimmed.isEmpty ? nextDefaultLabel() : trimmed
+        let slug = finalLabel.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let prefix = slug.isEmpty ? "account" : String(slug.prefix(20))
+        let uniqueSuffix = String(UUID().uuidString.prefix(6)).lowercased()
+        let id = "\(prefix)-\(uniqueSuffix)"
+        return AccountProfile(id: id, label: finalLabel, fileName: "\(id).json")
     }
 
     func saveState() {
@@ -214,8 +283,8 @@ final class CodexAccountManager {
         return id
     }
 
-    func identity(for slot: AccountSlot) -> AuthIdentity? {
-        guard let data = try? Data(contentsOf: profileURL(for: slot)) else { return nil }
+    func identity(for account: AccountProfile) -> AuthIdentity? {
+        guard let data = try? Data(contentsOf: profileURL(for: account)) else { return nil }
         return parseIdentity(from: data)
     }
 
@@ -224,58 +293,66 @@ final class CodexAccountManager {
         return parseIdentity(from: data)
     }
 
-    func detectActiveSlot() -> AccountSlot? {
+    func detectActiveAccount() -> AccountProfile? {
         guard let activeData = try? Data(contentsOf: activeAuthURL),
               let activeId = parseIdentity(from: activeData) else {
             return nil
         }
 
         if let activeKey = activeId.uniqueKey {
-            for slot in AccountSlot.allCases {
-                if let slotId = identity(for: slot), slotId.uniqueKey == activeKey {
-                    return slot
+            for account in state.accounts {
+                if let acctId = identity(for: account), acctId.uniqueKey == activeKey {
+                    return account
                 }
             }
         }
 
-        for slot in AccountSlot.allCases {
-            if let slotData = try? Data(contentsOf: profileURL(for: slot)), slotData == activeData {
-                return slot
+        for account in state.accounts {
+            if let acctData = try? Data(contentsOf: profileURL(for: account)), acctData == activeData {
+                return account
             }
         }
 
         return nil
     }
 
+    func index(of account: AccountProfile) -> Int? {
+        state.accounts.firstIndex(where: { $0.id == account.id })
+    }
+
+    func nextAccount(after current: AccountProfile?) -> AccountProfile? {
+        guard state.accounts.count >= 2 else { return nil }
+        guard let current = current, let idx = index(of: current) else {
+            return state.accounts.first
+        }
+        let nextIdx = (idx + 1) % state.accounts.count
+        return state.accounts[nextIdx]
+    }
+
     /// Saves the currently active ~/.codex/auth.json back to its matching profile
     /// so rotated OAuth refresh tokens are never lost when switching away.
     func syncActiveAuthBackToMatchingProfile() {
         guard let activeData = try? Data(contentsOf: activeAuthURL),
-              let activeId = parseIdentity(from: activeData) else {
+              let activeId = parseIdentity(from: activeData),
+              let matched = detectActiveAccount() else {
             return
         }
 
-        var matchedSlot = detectActiveSlot()
-        if matchedSlot == nil, !hasProfile(.account1) {
-            matchedSlot = .account1
-        }
-
-        guard let slot = matchedSlot else { return }
-        if let existingId = identity(for: slot),
+        if let existingId = identity(for: matched),
            let k1 = existingId.uniqueKey,
            let k2 = activeId.uniqueKey,
            k1 != k2 {
             return
         }
 
-        let targetURL = profileURL(for: slot)
+        let targetURL = profileURL(for: matched)
         if let existingData = try? Data(contentsOf: targetURL), existingData == activeData {
             return
         }
 
         if writeAtomic(data: activeData, to: targetURL, permissions: 0o600) {
-            if state.activeSlot != slot {
-                state.activeSlot = slot
+            if state.activeAccountId != matched.id {
+                state.activeAccountId = matched.id
                 saveState()
             }
         }
@@ -294,19 +371,26 @@ final class CodexAccountManager {
     }
 
     enum SwitchResult {
-        case success(restartedApp: Bool, subtitle: String)
+        case success(account: AccountProfile, restartedApp: Bool, subtitle: String)
         case failure(String)
     }
 
-    func switchTo(slot: AccountSlot, completion: @escaping (SwitchResult) -> Void) {
+    func switchTo(accountId: String, completion: @escaping (SwitchResult) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             self.syncActiveAuthBackToMatchingProfile()
 
-            let targetURL = self.profileURL(for: slot)
+            guard let target = self.account(withId: accountId) else {
+                DispatchQueue.main.async {
+                    completion(.failure("Selected account no longer exists."))
+                }
+                return
+            }
+
+            let targetURL = self.profileURL(for: target)
             guard let targetData = try? Data(contentsOf: targetURL),
                   let targetId = self.parseIdentity(from: targetData) else {
                 DispatchQueue.main.async {
-                    completion(.failure("Profile for \(self.state.label(for: slot)) is missing or invalid."))
+                    completion(.failure("Profile for \(target.label) is missing or invalid."))
                 }
                 return
             }
@@ -320,7 +404,7 @@ final class CodexAccountManager {
                 return
             }
 
-            self.state.activeSlot = slot
+            self.state.activeAccountId = target.id
             self.saveState()
 
             var restarted = false
@@ -330,7 +414,7 @@ final class CodexAccountManager {
 
             let subtitle = targetId.displaySubtitle
             DispatchQueue.main.async {
-                completion(.success(restartedApp: restarted, subtitle: subtitle))
+                completion(.success(account: target, restartedApp: restarted, subtitle: subtitle))
             }
         }
     }
@@ -361,7 +445,6 @@ final class CodexAccountManager {
             app.forceTerminate()
         }
 
-        // Allow bundled codex app-server child processes to exit cleanly
         Thread.sleep(forTimeInterval: 0.6)
 
         guard let appURL = relaunchURL, fileManager.fileExists(atPath: appURL.path) else {
@@ -380,18 +463,78 @@ final class CodexAccountManager {
         return launched
     }
 
-    func captureCurrentAuth(into slot: AccountSlot) -> Result<AuthIdentity, NSError> {
+    func findDuplicateAccount(for newIdentity: AuthIdentity, excludingAccountId: String? = nil) -> AccountProfile? {
+        guard let newKey = newIdentity.uniqueKey else { return nil }
+        for acct in state.accounts where acct.id != excludingAccountId {
+            if let existingKey = identity(for: acct)?.uniqueKey, existingKey == newKey {
+                return acct
+            }
+        }
+        return nil
+    }
+
+    func addAccountFromActiveAuth(label: String) -> Result<(AccountProfile, AuthIdentity), NSError> {
         guard let data = try? Data(contentsOf: activeAuthURL),
               let id = parseIdentity(from: data) else {
             return .failure(NSError(domain: "CodexSwitcher", code: 1, userInfo: [NSLocalizedDescriptionKey: "No valid ~/.codex/auth.json found."]))
         }
-        guard writeAtomic(data: data, to: profileURL(for: slot), permissions: 0o600) else {
+        if let dup = findDuplicateAccount(for: id) {
+            return .failure(NSError(domain: "CodexSwitcher", code: 3, userInfo: [NSLocalizedDescriptionKey: "This login is already saved as '\(dup.label)'."]))
+        }
+        let profile = makeNewAccountProfile(label: label)
+        guard writeAtomic(data: data, to: profileURL(for: profile), permissions: 0o600) else {
             return .failure(NSError(domain: "CodexSwitcher", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not write profile file."]))
         }
         ensureFileAuthStoreConfig()
-        state.activeSlot = slot
+        state.accounts.append(profile)
+        state.activeAccountId = profile.id
         saveState()
-        return .success(id)
+        return .success((profile, id))
+    }
+
+    func overwriteAccountWithActiveAuth(accountId: String) -> Result<(AccountProfile, AuthIdentity), NSError> {
+        guard let idx = state.accounts.firstIndex(where: { $0.id == accountId }) else {
+            return .failure(NSError(domain: "CodexSwitcher", code: 4, userInfo: [NSLocalizedDescriptionKey: "Account not found."]))
+        }
+        guard let data = try? Data(contentsOf: activeAuthURL),
+              let id = parseIdentity(from: data) else {
+            return .failure(NSError(domain: "CodexSwitcher", code: 1, userInfo: [NSLocalizedDescriptionKey: "No valid ~/.codex/auth.json found."]))
+        }
+        let profile = state.accounts[idx]
+        guard writeAtomic(data: data, to: profileURL(for: profile), permissions: 0o600) else {
+            return .failure(NSError(domain: "CodexSwitcher", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not write profile file."]))
+        }
+        ensureFileAuthStoreConfig()
+        state.activeAccountId = profile.id
+        saveState()
+        return .success((profile, id))
+    }
+
+    func renameAccount(accountId: String, to newLabel: String) {
+        guard let idx = state.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        let trimmed = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        state.accounts[idx].label = trimmed
+        saveState()
+    }
+
+    func moveAccount(accountId: String, offset: Int) {
+        guard let idx = state.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        let dest = idx + offset
+        guard dest >= 0, dest < state.accounts.count else { return }
+        let item = state.accounts.remove(at: idx)
+        state.accounts.insert(item, at: dest)
+        saveState()
+    }
+
+    func removeAccount(accountId: String) {
+        guard let idx = state.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        let removed = state.accounts.remove(at: idx)
+        try? fileManager.removeItem(at: profileURL(for: removed))
+        if state.activeAccountId == accountId {
+            state.activeAccountId = detectActiveAccount()?.id
+        }
+        saveState()
     }
 
     func resolveCodexCLIPath() -> String? {
@@ -469,7 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var syncTimer: Timer?
     private var isSwitching = false
     private var activeLoginProcess: Process?
-    private var activeLoginSlot: AccountSlot?
+    private var activeLoginTargetLabel: String?
     private var activeLoginTempDir: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -501,11 +644,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Status Bar UI
 
+    private func shortMenuBarText(for account: AccountProfile, index: Int) -> String {
+        if manager.state.showLabelInMenuBar {
+            let trimmed = account.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "Account \(index + 1)" {
+                return " Acc \(index + 1)"
+            }
+            let maxLen = 14
+            if trimmed.count > maxLen {
+                return " " + String(trimmed.prefix(maxLen - 1)) + "…"
+            }
+            return " \(trimmed)"
+        }
+        return " Acc \(index + 1)"
+    }
+
     private func updateStatusBarAppearance() {
         DispatchQueue.main.async {
             guard let button = self.statusItem.button else { return }
 
-            let activeSlot = self.manager.detectActiveSlot()
+            let activeAccount = self.manager.detectActiveAccount()
             let activeId = self.manager.activeIdentity()
 
             if let image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "Codex Switcher") {
@@ -519,19 +677,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.title = " Switching…"
             } else if self.activeLoginProcess != nil {
                 button.title = " Login…"
-            } else if let slot = activeSlot {
-                button.title = " Acc \(slot.shortBadge)"
+            } else if let acct = activeAccount, let idx = self.manager.index(of: acct) {
+                button.title = self.shortMenuBarText(for: acct, index: idx)
             } else if activeId != nil {
-                button.title = " Acc ?"
+                button.title = " Unsaved"
             } else {
                 button.title = " Out"
             }
 
-            if let slot = activeSlot {
-                let label = self.manager.state.label(for: slot)
+            if let acct = activeAccount {
                 let sub = activeId?.displaySubtitle ?? ""
-                let detail = sub.isEmpty ? label : "\(label) (\(sub))"
-                button.toolTip = "Codex Switcher — \(detail)\nClick for menu · ⌥Click to quick-switch"
+                let detail = sub.isEmpty ? acct.label : "\(acct.label) (\(sub))"
+                button.toolTip = "Codex Switcher — \(detail)\nClick for menu · ⌥Click to cycle accounts"
             } else {
                 button.toolTip = "Codex Switcher\nClick for menu"
             }
@@ -540,7 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {
         if let event = NSApp.currentEvent, event.modifierFlags.contains(.option) {
-            quickToggle()
+            quickCycle()
             return
         }
 
@@ -559,14 +716,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
-        let activeSlot = manager.detectActiveSlot()
+        let activeAccount = manager.detectActiveAccount()
         let activeId = manager.activeIdentity()
 
         let headerText: String
-        if let slot = activeSlot {
-            let label = manager.state.label(for: slot)
+        if let acct = activeAccount {
             let sub = activeId?.displaySubtitle ?? ""
-            headerText = sub.isEmpty ? "Active: \(label)" : "Active: \(label) (\(sub))"
+            headerText = sub.isEmpty ? "Active: \(acct.label)" : "Active: \(acct.label) (\(sub))"
         } else if let id = activeId {
             let sub = id.displaySubtitle
             headerText = sub.isEmpty ? "Active: Unsaved Login" : "Active: Unsaved (\(sub))"
@@ -578,64 +734,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(headerItem)
         menu.addItem(.separator())
 
-        if activeLoginProcess != nil, let loginSlot = activeLoginSlot {
-            let waitItem = NSMenuItem(title: "Waiting for browser login (\(manager.state.label(for: loginSlot)))…", action: nil, keyEquivalent: "")
+        // Primary 1-Click Action
+        if activeLoginProcess != nil, let label = activeLoginTargetLabel {
+            let waitItem = NSMenuItem(title: "Waiting for browser login (\(label))…", action: nil, keyEquivalent: "")
             waitItem.isEnabled = false
             menu.addItem(waitItem)
 
             let cancelItem = NSMenuItem(title: "Cancel Browser Login", action: #selector(cancelBrowserLogin), keyEquivalent: "")
             cancelItem.target = self
             menu.addItem(cancelItem)
-        } else if let current = activeSlot {
-            let target = current.other
-            if manager.hasProfile(target) {
-                let targetLabel = manager.state.label(for: target)
-                let targetSub = manager.identity(for: target)?.displaySubtitle ?? ""
-                let title = targetSub.isEmpty
-                    ? "Switch to \(targetLabel)"
-                    : "Switch to \(targetLabel) (\(targetSub))"
-                let switchItem = NSMenuItem(title: title, action: #selector(quickToggleAction), keyEquivalent: "s")
-                switchItem.target = self
-                switchItem.isEnabled = !isSwitching
-                menu.addItem(switchItem)
-            } else {
-                let addItem = NSMenuItem(title: "Add \(manager.state.label(for: target)) (Browser Login)…", action: #selector(loginSlotAction(_:)), keyEquivalent: "")
-                addItem.target = self
-                addItem.representedObject = target.rawValue
-                menu.addItem(addItem)
-            }
-        } else if manager.hasProfile(.account1) || manager.hasProfile(.account2) {
-            for slot in AccountSlot.allCases where manager.hasProfile(slot) {
-                let item = NSMenuItem(title: "Activate \(manager.state.label(for: slot))", action: #selector(switchToSlotAction(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = slot.rawValue
-                menu.addItem(item)
-            }
+        } else if let next = manager.nextAccount(after: activeAccount) {
+            let nextSub = manager.identity(for: next)?.displaySubtitle ?? ""
+            let title = nextSub.isEmpty
+                ? "Switch to Next: \(next.label)"
+                : "Switch to Next: \(next.label) (\(nextSub))"
+            let switchItem = NSMenuItem(title: title, action: #selector(quickCycleAction), keyEquivalent: "s")
+            switchItem.target = self
+            switchItem.isEnabled = !isSwitching
+            menu.addItem(switchItem)
+        } else if manager.state.accounts.count <= 1 {
+            let addItem = NSMenuItem(title: "+ Add Another Account (Browser Login)…", action: #selector(addNewAccountViaBrowser), keyEquivalent: "n")
+            addItem.target = self
+            menu.addItem(addItem)
         }
 
         menu.addItem(.separator())
 
-        for slot in AccountSlot.allCases {
-            let label = manager.state.label(for: slot)
-            let exists = manager.hasProfile(slot)
-            let sub = manager.identity(for: slot)?.displaySubtitle ?? ""
-
-            let title: String
-            if !exists {
-                title = "\(label) — Not Configured (Click to Login)"
-            } else if sub.isEmpty {
-                title = label
-            } else {
-                title = "\(label) — \(sub)"
+        // Account List (1-click switching across N accounts)
+        if manager.state.accounts.isEmpty {
+            let emptyItem = NSMenuItem(title: "No saved accounts yet", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
+        } else {
+            for (idx, account) in manager.state.accounts.enumerated() {
+                let sub = manager.identity(for: account)?.displaySubtitle ?? ""
+                let title = sub.isEmpty ? account.label : "\(account.label) — \(sub)"
+                let key = idx < 9 ? "\(idx + 1)" : ""
+                let item = NSMenuItem(title: title, action: #selector(accountItemClicked(_:)), keyEquivalent: key)
+                item.target = self
+                item.representedObject = account.id
+                item.state = (activeAccount?.id == account.id) ? .on : .off
+                item.isEnabled = !isSwitching
+                menu.addItem(item)
             }
-
-            let item = NSMenuItem(title: title, action: #selector(accountItemClicked(_:)), keyEquivalent: slot.shortBadge)
-            item.target = self
-            item.representedObject = slot.rawValue
-            item.state = (activeSlot == slot) ? .on : .off
-            item.isEnabled = !isSwitching
-            menu.addItem(item)
         }
+
+        let addMoreItem = NSMenuItem(title: "+ Add Account…", action: #selector(addNewAccountViaBrowser), keyEquivalent: "+")
+        addMoreItem.target = self
+        addMoreItem.isEnabled = (activeLoginProcess == nil && !isSwitching)
+        menu.addItem(addMoreItem)
 
         menu.addItem(.separator())
 
@@ -656,48 +803,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restartNowItem.target = self
         menu.addItem(restartNowItem)
 
-        let advancedMenu = NSMenu()
-        for slot in AccountSlot.allCases {
-            let loginItem = NSMenuItem(
-                title: manager.hasProfile(slot)
-                    ? "Re-login \(manager.state.label(for: slot)) via Browser…"
-                    : "Login \(manager.state.label(for: slot)) via Browser…",
-                action: #selector(loginSlotAction(_:)),
-                keyEquivalent: ""
-            )
-            loginItem.target = self
-            loginItem.representedObject = slot.rawValue
-            loginItem.isEnabled = (activeLoginProcess == nil)
-            advancedMenu.addItem(loginItem)
-        }
+        // Manage Accounts Submenu
+        let manageMenu = NSMenu()
+        for (idx, account) in manager.state.accounts.enumerated() {
+            let acctSubmenu = NSMenu()
 
-        advancedMenu.addItem(.separator())
-
-        for slot in AccountSlot.allCases {
-            let captureItem = NSMenuItem(
-                title: "Save Active ~/.codex/auth.json as \(manager.state.label(for: slot))",
-                action: #selector(captureActiveAction(_:)),
-                keyEquivalent: ""
-            )
-            captureItem.target = self
-            captureItem.representedObject = slot.rawValue
-            advancedMenu.addItem(captureItem)
-        }
-
-        advancedMenu.addItem(.separator())
-
-        for slot in AccountSlot.allCases {
-            let renameItem = NSMenuItem(
-                title: "Rename \(manager.state.label(for: slot))…",
-                action: #selector(renameSlotAction(_:)),
-                keyEquivalent: ""
-            )
+            let renameItem = NSMenuItem(title: "Rename…", action: #selector(renameAccountAction(_:)), keyEquivalent: "")
             renameItem.target = self
-            renameItem.representedObject = slot.rawValue
-            advancedMenu.addItem(renameItem)
+            renameItem.representedObject = account.id
+            acctSubmenu.addItem(renameItem)
+
+            let reloginItem = NSMenuItem(title: "Re-login via Browser…", action: #selector(reloginAccountAction(_:)), keyEquivalent: "")
+            reloginItem.target = self
+            reloginItem.representedObject = account.id
+            reloginItem.isEnabled = (activeLoginProcess == nil)
+            acctSubmenu.addItem(reloginItem)
+
+            let overwriteItem = NSMenuItem(title: "Overwrite with Active ~/.codex/auth.json", action: #selector(overwriteAccountAction(_:)), keyEquivalent: "")
+            overwriteItem.target = self
+            overwriteItem.representedObject = account.id
+            acctSubmenu.addItem(overwriteItem)
+
+            if manager.state.accounts.count > 1 {
+                acctSubmenu.addItem(.separator())
+                let upItem = NSMenuItem(title: "Move Up", action: #selector(moveAccountUpAction(_:)), keyEquivalent: "")
+                upItem.target = self
+                upItem.representedObject = account.id
+                upItem.isEnabled = (idx > 0)
+                acctSubmenu.addItem(upItem)
+
+                let downItem = NSMenuItem(title: "Move Down", action: #selector(moveAccountDownAction(_:)), keyEquivalent: "")
+                downItem.target = self
+                downItem.representedObject = account.id
+                downItem.isEnabled = (idx < manager.state.accounts.count - 1)
+                acctSubmenu.addItem(downItem)
+            }
+
+            acctSubmenu.addItem(.separator())
+            let removeItem = NSMenuItem(title: "Remove Account…", action: #selector(removeAccountAction(_:)), keyEquivalent: "")
+            removeItem.target = self
+            removeItem.representedObject = account.id
+            acctSubmenu.addItem(removeItem)
+
+            let rootItem = NSMenuItem(title: account.label, action: nil, keyEquivalent: "")
+            rootItem.submenu = acctSubmenu
+            manageMenu.addItem(rootItem)
         }
 
-        advancedMenu.addItem(.separator())
+        if !manager.state.accounts.isEmpty {
+            manageMenu.addItem(.separator())
+        }
+
+        let captureNewItem = NSMenuItem(
+            title: "Save Active ~/.codex/auth.json as New Account…",
+            action: #selector(captureActiveAsNewAction),
+            keyEquivalent: ""
+        )
+        captureNewItem.target = self
+        manageMenu.addItem(captureNewItem)
+
+        let manageRoot = NSMenuItem(title: "Manage Accounts", action: nil, keyEquivalent: "")
+        manageRoot.submenu = manageMenu
+        menu.addItem(manageRoot)
+
+        // Settings Submenu
+        let settingsMenu = NSMenu()
+        let showNameItem = NSMenuItem(
+            title: "Show Account Name in Menu Bar",
+            action: #selector(toggleShowLabelInMenuBar),
+            keyEquivalent: ""
+        )
+        showNameItem.target = self
+        showNameItem.state = manager.state.showLabelInMenuBar ? .on : .off
+        settingsMenu.addItem(showNameItem)
 
         let loginLaunchItem = NSMenuItem(
             title: "Launch at Login",
@@ -706,7 +884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         loginLaunchItem.target = self
         loginLaunchItem.state = manager.isLaunchAtLoginEnabled() ? .on : .off
-        advancedMenu.addItem(loginLaunchItem)
+        settingsMenu.addItem(loginLaunchItem)
 
         let openDirItem = NSMenuItem(
             title: "Open Switcher Folder in Finder",
@@ -714,15 +892,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keyEquivalent: ""
         )
         openDirItem.target = self
-        advancedMenu.addItem(openDirItem)
+        settingsMenu.addItem(openDirItem)
 
-        let advancedRoot = NSMenuItem(title: "Accounts & Settings", action: nil, keyEquivalent: "")
-        advancedRoot.submenu = advancedMenu
-        menu.addItem(advancedRoot)
+        let settingsRoot = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        settingsRoot.submenu = settingsMenu
+        menu.addItem(settingsRoot)
 
         menu.addItem(.separator())
 
-        let hintItem = NSMenuItem(title: "Tip: ⌥Click menu bar icon to quick-switch", action: nil, keyEquivalent: "")
+        let hintItem = NSMenuItem(title: "Tip: ⌥Click menu bar icon to cycle accounts", action: nil, keyEquivalent: "")
         hintItem.isEnabled = false
         menu.addItem(hintItem)
 
@@ -735,66 +913,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Actions
 
-    @objc private func quickToggleAction() {
-        quickToggle()
+    @objc private func quickCycleAction() {
+        quickCycle()
     }
 
-    private func quickToggle() {
+    private func quickCycle() {
         guard !isSwitching else { return }
         manager.syncActiveAuthBackToMatchingProfile()
 
-        let current = manager.detectActiveSlot() ?? manager.state.activeSlot ?? .account1
-        let target = current.other
-
-        if !manager.hasProfile(target) {
-            startBrowserLogin(for: target)
+        let current = manager.detectActiveAccount() ?? manager.account(withId: manager.state.activeAccountId)
+        guard let next = manager.nextAccount(after: current) else {
+            addNewAccountViaBrowser()
             return
         }
-        performSwitch(to: target)
+        performSwitch(to: next.id)
     }
 
     @objc private func accountItemClicked(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let slot = AccountSlot(rawValue: raw) else { return }
+        guard let accountId = sender.representedObject as? String,
+              let target = manager.account(withId: accountId) else { return }
 
-        if !manager.hasProfile(slot) {
-            startBrowserLogin(for: slot)
-            return
-        }
-
-        if manager.detectActiveSlot() == slot {
+        if manager.detectActiveAccount()?.id == target.id {
             manager.syncActiveAuthBackToMatchingProfile()
-            let sub = manager.identity(for: slot)?.displaySubtitle ?? ""
+            let sub = manager.identity(for: target)?.displaySubtitle ?? ""
             notify(
                 title: "Codex Switcher",
-                message: "\(manager.state.label(for: slot)) is already active" + (sub.isEmpty ? "" : " (\(sub))")
+                message: "\(target.label) is already active" + (sub.isEmpty ? "" : " (\(sub))")
             )
             return
         }
 
-        performSwitch(to: slot)
+        performSwitch(to: target.id)
     }
 
-    @objc private func switchToSlotAction(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let slot = AccountSlot(rawValue: raw) else { return }
-        performSwitch(to: slot)
-    }
-
-    private func performSwitch(to target: AccountSlot) {
+    private func performSwitch(to accountId: String) {
         guard !isSwitching else { return }
         isSwitching = true
         updateStatusBarAppearance()
 
-        let targetLabel = manager.state.label(for: target)
-        manager.switchTo(slot: target) { [weak self] result in
+        manager.switchTo(accountId: accountId) { [weak self] result in
             guard let self = self else { return }
             self.isSwitching = false
             self.updateStatusBarAppearance()
 
             switch result {
-            case .success(let restarted, let subtitle):
-                let acctText = subtitle.isEmpty ? targetLabel : "\(targetLabel) (\(subtitle))"
+            case .success(let account, let restarted, let subtitle):
+                let acctText = subtitle.isEmpty ? account.label : "\(account.label) (\(subtitle))"
                 let msg = restarted
                     ? "Switched to \(acctText) and restarted ChatGPT / Codex."
                     : "Switched to \(acctText). Restart Codex or start a new CLI session to use it."
@@ -805,13 +969,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func loginSlotAction(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let slot = AccountSlot(rawValue: raw) else { return }
-        startBrowserLogin(for: slot)
+    @objc private func addNewAccountViaBrowser() {
+        guard activeLoginProcess == nil else {
+            notify(title: "Codex Switcher", message: "A browser login is already in progress.")
+            return
+        }
+
+        if let label = promptForLabel(
+            title: "Add Codex Account",
+            message: "Name this account (e.g. Work, Personal, Alt #3):",
+            defaultValue: manager.nextDefaultLabel(),
+            actionTitle: "Login in Browser"
+        ) {
+            startBrowserLogin(mode: .newAccount(label: label))
+        }
     }
 
-    private func startBrowserLogin(for slot: AccountSlot) {
+    @objc private func reloginAccountAction(_ sender: NSMenuItem) {
+        guard let accountId = sender.representedObject as? String,
+              let account = manager.account(withId: accountId) else { return }
+        startBrowserLogin(mode: .existingAccount(account))
+    }
+
+    private enum BrowserLoginMode {
+        case newAccount(label: String)
+        case existingAccount(AccountProfile)
+
+        var displayLabel: String {
+            switch self {
+            case .newAccount(let label): return label
+            case .existingAccount(let acct): return acct.label
+            }
+        }
+
+        var existingId: String? {
+            switch self {
+            case .newAccount: return nil
+            case .existingAccount(let acct): return acct.id
+            }
+        }
+    }
+
+    private func startBrowserLogin(mode: BrowserLoginMode) {
         guard activeLoginProcess == nil else {
             notify(title: "Codex Switcher", message: "A browser login is already in progress.")
             return
@@ -844,25 +1043,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
+        let label = mode.displayLabel
         activeLoginProcess = process
-        activeLoginSlot = slot
+        activeLoginTargetLabel = label
         activeLoginTempDir = tempDir
         updateStatusBarAppearance()
 
-        let label = manager.state.label(for: slot)
         notify(
             title: "Codex Switcher — \(label)",
-            message: "Browser opened for \(label). Use an incognito/private window or account chooser if auto-logged into your other account."
+            message: "Browser opened for \(label). Use an incognito/private window or account chooser if auto-logged into another account."
         )
 
         process.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 let capturedTemp = tempDir
-                let targetSlot = slot
 
                 self.activeLoginProcess = nil
-                self.activeLoginSlot = nil
+                self.activeLoginTargetLabel = nil
                 self.activeLoginTempDir = nil
 
                 defer {
@@ -883,23 +1081,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
 
-                let otherSlot = targetSlot.other
-                if let otherId = self.manager.identity(for: otherSlot),
-                   let k1 = otherId.uniqueKey,
-                   let k2 = newId.uniqueKey,
-                   k1 == k2 {
-                    self.showSameAccountWarning(targetSlot: targetSlot, email: newId.email)
+                if let dup = self.manager.findDuplicateAccount(for: newId, excludingAccountId: mode.existingId) {
+                    self.showSameAccountWarning(targetLabel: label, existingLabel: dup.label, email: newId.email)
                     return
                 }
 
-                guard self.manager.writeAtomic(data: data, to: self.manager.profileURL(for: targetSlot), permissions: 0o600) else {
-                    self.notify(title: "Codex Switcher Error", message: "Login succeeded, but failed to save profile.")
-                    return
+                let savedProfile: AccountProfile
+                switch mode {
+                case .newAccount(let name):
+                    let profile = self.manager.makeNewAccountProfile(label: name)
+                    guard self.manager.writeAtomic(data: data, to: self.manager.profileURL(for: profile), permissions: 0o600) else {
+                        self.notify(title: "Codex Switcher Error", message: "Login succeeded, but failed to save profile.")
+                        return
+                    }
+                    self.manager.state.accounts.append(profile)
+                    self.manager.saveState()
+                    savedProfile = profile
+                case .existingAccount(let existing):
+                    guard self.manager.writeAtomic(data: data, to: self.manager.profileURL(for: existing), permissions: 0o600) else {
+                        self.notify(title: "Codex Switcher Error", message: "Login succeeded, but failed to update profile.")
+                        return
+                    }
+                    savedProfile = existing
                 }
 
                 let sub = newId.displaySubtitle
-                let detail = sub.isEmpty ? label : "\(label) (\(sub))"
-                self.notify(title: "Codex Switcher", message: "Saved \(detail)! Click Switch in the menu bar to activate it.")
+                let detail = sub.isEmpty ? savedProfile.label : "\(savedProfile.label) (\(sub))"
+                self.notify(title: "Codex Switcher", message: "Saved \(detail)! Click it in the menu bar to switch.")
             }
         }
 
@@ -907,7 +1115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try process.run()
         } catch {
             activeLoginProcess = nil
-            activeLoginSlot = nil
+            activeLoginTargetLabel = nil
             activeLoginTempDir = nil
             try? FileManager.default.removeItem(at: tempDir)
             updateStatusBarAppearance()
@@ -915,13 +1123,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func showSameAccountWarning(targetSlot: AccountSlot, email: String?) {
+    private func showSameAccountWarning(targetLabel: String, existingLabel: String, email: String?) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Same Account Detected"
-        let who = email ?? "the same OpenAI account"
-        alert.informativeText = "The browser login returned \(who), which is already saved as \(manager.state.label(for: targetSlot.other)).\n\nTip: Sign out on chatgpt.com in your browser (or use an account chooser / incognito browser) and try Login \(manager.state.label(for: targetSlot)) again."
+        let who = email ?? "that OpenAI account"
+        alert.informativeText = "Browser login returned \(who), which is already saved as '\(existingLabel)'.\n\nTip: Sign out on chatgpt.com in your browser (or use an incognito window / account chooser) and try adding '\(targetLabel)' again."
         alert.addButton(withTitle: "OK")
         alert.runModal()
     }
@@ -929,7 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func cancelBrowserLogin() {
         activeLoginProcess?.terminate()
         activeLoginProcess = nil
-        activeLoginSlot = nil
+        activeLoginTargetLabel = nil
         if let dir = activeLoginTempDir {
             try? FileManager.default.removeItem(at: dir)
             activeLoginTempDir = nil
@@ -938,47 +1146,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notify(title: "Codex Switcher", message: "Cancelled browser login.")
     }
 
-    @objc private func captureActiveAction(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let slot = AccountSlot(rawValue: raw) else { return }
-        switch manager.captureCurrentAuth(into: slot) {
-        case .success(let id):
+    @objc private func captureActiveAsNewAction() {
+        guard let label = promptForLabel(
+            title: "Save Active Login",
+            message: "Name for the currently active ~/.codex/auth.json:",
+            defaultValue: manager.nextDefaultLabel(),
+            actionTitle: "Save Account"
+        ) else { return }
+
+        switch manager.addAccountFromActiveAuth(label: label) {
+        case .success(let (acct, id)):
             updateStatusBarAppearance()
             let sub = id.displaySubtitle
             notify(
                 title: "Codex Switcher",
-                message: "Saved current auth.json as \(manager.state.label(for: slot))" + (sub.isEmpty ? "" : " (\(sub))")
+                message: "Saved '\(acct.label)'" + (sub.isEmpty ? "" : " (\(sub))")
             )
         case .failure(let err):
             notify(title: "Codex Switcher Error", message: err.localizedDescription)
         }
     }
 
-    @objc private func renameSlotAction(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let slot = AccountSlot(rawValue: raw) else { return }
+    @objc private func overwriteAccountAction(_ sender: NSMenuItem) {
+        guard let accountId = sender.representedObject as? String else { return }
+        switch manager.overwriteAccountWithActiveAuth(accountId: accountId) {
+        case .success(let (acct, id)):
+            updateStatusBarAppearance()
+            let sub = id.displaySubtitle
+            notify(
+                title: "Codex Switcher",
+                message: "Updated '\(acct.label)'" + (sub.isEmpty ? "" : " (\(sub))")
+            )
+        case .failure(let err):
+            notify(title: "Codex Switcher Error", message: err.localizedDescription)
+        }
+    }
+
+    @objc private func renameAccountAction(_ sender: NSMenuItem) {
+        guard let accountId = sender.representedObject as? String,
+              let account = manager.account(withId: accountId) else { return }
+
+        if let newLabel = promptForLabel(
+            title: "Rename Account",
+            message: "Enter a new label for '\(account.label)':",
+            defaultValue: account.label,
+            actionTitle: "Save"
+        ) {
+            manager.renameAccount(accountId: accountId, to: newLabel)
+            updateStatusBarAppearance()
+        }
+    }
+
+    @objc private func moveAccountUpAction(_ sender: NSMenuItem) {
+        guard let accountId = sender.representedObject as? String else { return }
+        manager.moveAccount(accountId: accountId, offset: -1)
+        updateStatusBarAppearance()
+    }
+
+    @objc private func moveAccountDownAction(_ sender: NSMenuItem) {
+        guard let accountId = sender.representedObject as? String else { return }
+        manager.moveAccount(accountId: accountId, offset: 1)
+        updateStatusBarAppearance()
+    }
+
+    @objc private func removeAccountAction(_ sender: NSMenuItem) {
+        guard let accountId = sender.representedObject as? String,
+              let account = manager.account(withId: accountId) else { return }
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Rename \(slot.defaultLabel)"
-        alert.informativeText = "Enter a short label (e.g. Work, Personal, Team):"
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-        field.stringValue = manager.state.label(for: slot)
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
+        alert.alertStyle = .warning
+        alert.messageText = "Remove '\(account.label)'?"
+        alert.informativeText = "This removes the saved profile from Codex Switcher. Your chat history and active ~/.codex/auth.json are not deleted."
+        alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
 
         if alert.runModal() == .alertFirstButtonReturn {
-            let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            manager.state.labels[slot.rawValue] = trimmed.isEmpty ? slot.defaultLabel : trimmed
-            manager.saveState()
+            manager.removeAccount(accountId: accountId)
             updateStatusBarAppearance()
+            notify(title: "Codex Switcher", message: "Removed '\(account.label)'.")
         }
+    }
+
+    private func promptForLabel(title: String, message: String, defaultValue: String, actionTitle: String) -> String? {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 250, height: 24))
+        field.stringValue = defaultValue
+        alert.accessoryView = field
+        alert.addButton(withTitle: actionTitle)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? defaultValue : trimmed
+        }
+        return nil
     }
 
     @objc private func toggleAutoRestart() {
         manager.state.autoRestartApp.toggle()
         manager.saveState()
+    }
+
+    @objc private func toggleShowLabelInMenuBar() {
+        manager.state.showLabelInMenuBar.toggle()
+        manager.saveState()
+        updateStatusBarAppearance()
     }
 
     @objc private func restartCodexNow() {
